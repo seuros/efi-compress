@@ -1,0 +1,13 @@
+[package]
+name = "efi-compress"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Abdelkader Boudih <oss@seuros.com>"]
+description = "EFI/Tiano firmware decompression (port of EDK2 Decompress.c)"
+license = "BSD-2-Clause-Patent"
+repository = "https://github.com/seuros/efi-compress"
+keywords = ["uefi", "efi", "tiano", "firmware", "decompression"]
+categories = ["compression", "encoding"]
+readme = "README.md"
+
