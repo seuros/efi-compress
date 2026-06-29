@@ -1,6 +1,6 @@
 [package]
 name = "efi-compress"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
 authors = ["Abdelkader Boudih <oss@seuros.com>"]
@@ -10,4 +10,9 @@ repository = "https://github.com/seuros/efi-compress"
 keywords = ["uefi", "efi", "tiano", "firmware", "decompression"]
 categories = ["compression", "encoding"]
 readme = "README.md"
+
+[dependencies]
+# Decoder-only: EDK2 LZMA sections are raw LZMA1 (.lzma alone format).
+# Drop encoder/xz/lzip/sha2; keep std for the io wrapper.
+lzma-rust2 = { version = "0.16.4", default-features = false, features = ["std"] }
 

@@ -4,4 +4,13 @@ version = 4
 
 [[package]]
 name = "efi-compress"
-version = "0.1.1"
+version = "0.2.0"
+dependencies = [
+ "lzma-rust2",
+]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.16.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce716bf1a316f47a280fc76295f6495b5bea4752bca01c3b3885e101b1c23c02"

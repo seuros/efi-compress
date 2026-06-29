@@ -1,28 +1,23 @@
 #![warn(clippy::all)]
 
-//! EFI/Tiano firmware decompression.
+//! UEFI firmware section decompression.
 //!
-//! This is a clean Rust port of EDK2's `BaseTools/Source/C/Common/Decompress.c`.
-//! Supports both the EFI Standard and Tiano compression variants.
+//! Handles the three compression variants found in UEFI images, selected via
+//! [`Compression`] and dispatched through [`decompress`]:
 //!
-//! # Header format
-//!
-//! The 8-byte header is:
-//! - bytes 0..4: CompressedSize (u32 LE) — size of compressed payload after the header
-//! - bytes 4..8: OriginalSize   (u32 LE) — size of decompressed output
-//!
-//! # Algorithm overview
-//!
-//! The algorithm is an LZSS + adaptive Huffman scheme. Three canonical Huffman
-//! tables are maintained: the C-table (char/length codes), the PT-table (position
-//! and extra-set codes). Blocks are decoded one at a time; each block begins with
-//! fresh table definitions.
+//! - [`Compression::EfiStandard`] and [`Compression::Tiano`] are a port of
+//!   EDK2's `BaseTools/Source/C/Common/Decompress.c`: an LZSS + adaptive Huffman
+//!   scheme behind an 8-byte header (CompressedSize u32 LE, OriginalSize u32 LE).
+//!   They differ only in position-code width.
+//! - [`Compression::Lzma`] handles `LzmaCustomDecompressGuid` sections: raw LZMA1
+//!   in the `.lzma` alone container, decoded via `lzma-rust2`.
 
 use std::fmt;
+use std::io::Read as _;
 
-// ---------------------------------------------------------------------------
+use lzma_rust2::LzmaReader;
+
 // Constants (verbatim from Decompress.c)
-// ---------------------------------------------------------------------------
 
 /// Bit-buffer size in bits (u32 holds the buffer).
 const BITBUFSIZ: u16 = 32;
@@ -72,9 +67,7 @@ const BAD_TABLE: u16 = u16::MAX;
 /// section.
 const MAX_DECOMPRESS_SIZE: u32 = 64 * 1024 * 1024;
 
-// ---------------------------------------------------------------------------
 // Public types
-// ---------------------------------------------------------------------------
 
 /// Decoded EFI compression header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,11 +80,13 @@ pub struct EfiHeader {
 
 /// Which compression variant to use for decompression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompressionType {
+pub enum Compression {
     /// EFI Standard compression (position bits = 4).
     EfiStandard,
     /// Tiano compression (position bits = 5).
     Tiano,
+    /// LZMA (`LzmaCustomDecompressGuid`), raw LZMA1 ".lzma alone" container.
+    Lzma,
 }
 
 /// Errors that can occur during decompression.
@@ -101,6 +96,8 @@ pub enum DecompressError {
     InputTooShort,
     /// The compressed data is malformed.
     InvalidData(&'static str),
+    /// The LZMA decoder rejected the stream.
+    Lzma(&'static str),
 }
 
 impl fmt::Display for DecompressError {
@@ -108,21 +105,33 @@ impl fmt::Display for DecompressError {
         match self {
             DecompressError::InputTooShort => write!(f, "input too short"),
             DecompressError::InvalidData(msg) => write!(f, "invalid data: {msg}"),
+            DecompressError::Lzma(msg) => write!(f, "lzma: {msg}"),
         }
+    }
+}
+
+impl From<std::io::Error> for DecompressError {
+    fn from(e: std::io::Error) -> Self {
+        use std::io::ErrorKind::*;
+        DecompressError::Lzma(match e.kind() {
+            UnexpectedEof => "unexpected end of stream",
+            InvalidData => "invalid lzma data",
+            InvalidInput => "invalid lzma input",
+            OutOfMemory => "out of memory",
+            _ => "lzma decode error",
+        })
     }
 }
 
 impl std::error::Error for DecompressError {}
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Parse the 8-byte header and return an [`EfiHeader`].
 ///
 /// `src` must be at least 8 bytes; the header layout is:
-/// - `[0..4]`: CompressedSize (u32 LE) — size of the compressed payload after the header
-/// - `[4..8]`: OriginalSize   (u32 LE) — size of the decompressed output
+/// - `[0..4]`: CompressedSize (u32 LE) - size of the compressed payload after the header
+/// - `[4..8]`: OriginalSize   (u32 LE) - size of the decompressed output
 pub fn parse_header(src: &[u8]) -> Result<EfiHeader, DecompressError> {
     if src.len() < 8 {
         return Err(DecompressError::InputTooShort);
@@ -140,11 +149,19 @@ pub fn parse_header(src: &[u8]) -> Result<EfiHeader, DecompressError> {
     Ok(EfiHeader { compressed_size, original_size })
 }
 
-/// Decompress EFI/Tiano compressed data.
+/// Decompress a firmware section.
 ///
-/// `src` must include the 8-byte header followed by the compressed payload.
+/// For [`Compression::EfiStandard`] and [`Compression::Tiano`], `src` must
+/// include the 8-byte EFI header followed by the compressed payload. For
+/// [`Compression::Lzma`], `src` is the raw LZMA1 ".lzma alone" container.
 /// Returns the decompressed bytes on success.
-pub fn decompress(src: &[u8], compression_type: CompressionType) -> Result<Vec<u8>, DecompressError> {
+pub fn decompress(src: &[u8], kind: Compression) -> Result<Vec<u8>, DecompressError> {
+    let pbit = match kind {
+        Compression::EfiStandard => EFIPBIT,
+        Compression::Tiano => MAXPBIT,
+        Compression::Lzma => return decompress_lzma(src),
+    };
+
     let header = parse_header(src)?;
     let orig_size = header.original_size;
     let comp_size = header.compressed_size;
@@ -157,19 +174,36 @@ pub fn decompress(src: &[u8], compression_type: CompressionType) -> Result<Vec<u
         return Err(DecompressError::InvalidData("original size exceeds maximum (64 MiB)"));
     }
 
-    let pbit = match compression_type {
-        CompressionType::EfiStandard => EFIPBIT,
-        CompressionType::Tiano => MAXPBIT,
-    };
-
     let payload = &src[8..8 + comp_size as usize];
     let decoder = Decoder::new(payload, orig_size, pbit);
     decoder.decode()
 }
 
-// ---------------------------------------------------------------------------
+/// props(1) + dict_size(4) + uncomp_size(8).
+const LZMA_HEADER_LEN: usize = 13;
+
+/// Decompress a raw LZMA1 ".lzma alone" container (the [`Compression::Lzma`] path).
+///
+/// Accepts EDK2 `LzmaCompress` output and legacy `.lzma` files, including the
+/// unknown-size sentinel. Output is capped at 64 MiB like [`decompress`].
+fn decompress_lzma(src: &[u8]) -> Result<Vec<u8>, DecompressError> {
+    if src.len() < LZMA_HEADER_LEN {
+        return Err(DecompressError::InputTooShort);
+    }
+
+    const CAP: u64 = MAX_DECOMPRESS_SIZE as u64;
+    let reader = LzmaReader::new_mem_limit(src, u32::MAX, None)?;
+
+    // Read one byte past the cap so an overrun errors instead of truncating.
+    let mut out = Vec::new();
+    reader.take(CAP + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > CAP {
+        return Err(DecompressError::InvalidData("original size exceeds maximum (64 MiB)"));
+    }
+    Ok(out)
+}
+
 // Decoder state
-// ---------------------------------------------------------------------------
 
 struct Decoder<'a> {
     /// Compressed source bytes (payload only, after header).
@@ -243,9 +277,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Bit I/O
-    // -----------------------------------------------------------------------
 
     /// Shift `bit_buf` left by `n` bits, refilling from `sub_bit_buf` and source.
     ///
@@ -283,9 +315,7 @@ impl<'a> Decoder<'a> {
         out
     }
 
-    // -----------------------------------------------------------------------
     // Table construction
-    // -----------------------------------------------------------------------
 
     /// Build a canonical Huffman decode table from code lengths.
     ///
@@ -463,7 +493,7 @@ impl<'a> Decoder<'a> {
     /// successive bits until a leaf symbol (`< threshold`) is reached.
     ///
     /// Shared by `read_c_len` (PT table), `decode_c` (C table), and `decode_p`
-    /// (PT table) — the three call sites differ only in table, index width, and
+    /// (PT table) - the three call sites differ only in table, index width, and
     /// threshold. Does not consume bits; callers `fill_buf` the symbol's length.
     fn decode_symbol(&self, table: &[u16], index_bits: u16, threshold: u16) -> u16 {
         let mut sym = table[(self.bit_buf >> (BITBUFSIZ - index_bits)) as usize];
@@ -484,9 +514,7 @@ impl<'a> Decoder<'a> {
         sym
     }
 
-    // -----------------------------------------------------------------------
     // Block header readers
-    // -----------------------------------------------------------------------
 
     /// Read PT code lengths (`mPTLen`) and build `mPTTable`.
     ///
@@ -608,9 +636,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Symbol decoders
-    // -----------------------------------------------------------------------
 
     /// Decode one char/length code.
     ///
@@ -663,9 +689,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    // -----------------------------------------------------------------------
     // Main decode loop
-    // -----------------------------------------------------------------------
 
     /// Decompress and return the output buffer.
     fn decode(mut self) -> Result<Vec<u8>, DecompressError> {
@@ -711,9 +735,7 @@ impl<'a> Decoder<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -727,9 +749,7 @@ mod tests {
         v
     }
 
-    // -----------------------------------------------------------------------
     // parse_header tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_header_too_short() {
@@ -765,19 +785,16 @@ mod tests {
         assert_eq!(h.compressed_size, 4);
     }
 
-    // -----------------------------------------------------------------------
     // Zero original size
-    // -----------------------------------------------------------------------
 
     #[test]
     fn decompress_zero_orig_size_returns_empty() {
         // comp_size=0, orig_size=0 → short-circuits before decoding, returns Ok([]).
         let hdr = make_header(0, 0);
-        let out = decompress(&hdr, CompressionType::EfiStandard).unwrap();
+        let out = decompress(&hdr, Compression::EfiStandard).unwrap();
         assert!(out.is_empty());
     }
 
-    // -----------------------------------------------------------------------
     // block_size = 0 regression (must not panic, must return Err)
     //
     // When get_bits(16) reads a block-size field of 0x0000 from the stream,
@@ -787,7 +804,6 @@ mod tests {
     //
     // Trigger: orig_size > 0 so the decode loop runs at least once, and the
     // first 16 bits of the payload are 0x0000 (block-size field = 0).
-    // -----------------------------------------------------------------------
 
     #[test]
     fn decompress_block_size_zero_returns_error() {
@@ -795,7 +811,7 @@ mod tests {
         // Payload starts with 0x00 0x00 … so get_bits(16) == 0, leaving block_size == 0.
         let mut data = make_header(16, 4);
         data.extend_from_slice(&[0x00_u8; 16]);
-        let result = decompress(&data, CompressionType::EfiStandard);
+        let result = decompress(&data, Compression::EfiStandard);
         assert!(
             result.is_err(),
             "expected Err for block_size=0 stream, got Ok"
@@ -806,11 +822,9 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Known test vectors — generated by uefi_firmware.efi_compressor.EfiCompress
+    // Known test vectors - generated by uefi_firmware.efi_compressor.EfiCompress
     // and verified with EfiDecompress (Python C extension wrapping the EDK2
     // reference implementation).
-    // -----------------------------------------------------------------------
 
     /// EFI-compressed encoding of the single ASCII byte b'A' (0x41).
     ///
@@ -870,21 +884,21 @@ mod tests {
     #[test]
     fn decompress_single_byte_a() {
         let data = efi_compressed_single_a();
-        let out = decompress(&data, CompressionType::EfiStandard).unwrap();
+        let out = decompress(&data, Compression::EfiStandard).unwrap();
         assert_eq!(out, b"A");
     }
 
     #[test]
     fn decompress_single_byte_zero() {
         let data = efi_compressed_single_zero();
-        let out = decompress(&data, CompressionType::EfiStandard).unwrap();
+        let out = decompress(&data, Compression::EfiStandard).unwrap();
         assert_eq!(out, &[0x00]);
     }
 
     #[test]
     fn decompress_hello_world() {
         let data = efi_compressed_hello_world();
-        let out = decompress(&data, CompressionType::EfiStandard).unwrap();
+        let out = decompress(&data, Compression::EfiStandard).unwrap();
         assert_eq!(out, b"Hello, World!");
     }
 
@@ -892,20 +906,18 @@ mod tests {
     fn decompress_repeated_byte_backreference() {
         // 32 × b'A' exercises the back-reference (copy) path.
         let data = efi_compressed_repeated_a();
-        let out = decompress(&data, CompressionType::EfiStandard).unwrap();
+        let out = decompress(&data, Compression::EfiStandard).unwrap();
         assert_eq!(out, vec![b'A'; 32]);
     }
 
-    // -----------------------------------------------------------------------
     // Garbage input must return Err, not panic.
-    // -----------------------------------------------------------------------
 
     #[test]
     fn decompress_garbage_returns_error() {
         // A valid-length header with 0xFF garbage payload.
         let mut data = make_header(16, 4);
         data.extend_from_slice(&[0xFF_u8; 16]);
-        let result = decompress(&data, CompressionType::EfiStandard);
+        let result = decompress(&data, Compression::EfiStandard);
         assert!(result.is_err(), "expected Err for garbage input, got Ok");
     }
 
@@ -913,24 +925,20 @@ mod tests {
     fn decompress_garbage_tiano_returns_error() {
         let mut data = make_header(16, 4);
         data.extend_from_slice(&[0xFF_u8; 16]);
-        let result = decompress(&data, CompressionType::Tiano);
+        let result = decompress(&data, Compression::Tiano);
         assert!(result.is_err(), "expected Err for garbage Tiano input, got Ok");
     }
 
-    // -----------------------------------------------------------------------
     // Compression type enum
-    // -----------------------------------------------------------------------
 
     #[test]
     fn compression_type_equality() {
-        assert_eq!(CompressionType::EfiStandard, CompressionType::EfiStandard);
-        assert_eq!(CompressionType::Tiano, CompressionType::Tiano);
-        assert_ne!(CompressionType::EfiStandard, CompressionType::Tiano);
+        assert_eq!(Compression::EfiStandard, Compression::EfiStandard);
+        assert_eq!(Compression::Tiano, Compression::Tiano);
+        assert_ne!(Compression::EfiStandard, Compression::Tiano);
     }
 
-    // -----------------------------------------------------------------------
     // Error display
-    // -----------------------------------------------------------------------
 
     #[test]
     fn error_display() {
@@ -948,13 +956,9 @@ mod tests {
         check(&DecompressError::InvalidData("x"));
     }
 
-    // -----------------------------------------------------------------------
-    // Fix 1: c_len index out-of-bounds guard — number == 511 (NC + 1)
-    //
-    // A malformed block claims 511 symbols in the C-length table (NC = 510).
-    // The loop must detect idx >= NC and return InvalidData, not panic.
-    // -----------------------------------------------------------------------
-
+    // c_len index out-of-bounds guard - number == 511 (NC + 1).
+    // A malformed block claims 511 symbols in the C-length table (NC = 510);
+    // the loop must detect idx >= NC and return InvalidData, not panic.
     #[test]
     fn decompress_c_len_number_511_returns_error() {
         // Build a payload that makes get_bits(CBIT=9) return 511 (0x1FF).
@@ -993,42 +997,31 @@ mod tests {
         data.push(0x0F); // remaining PT ch bits + C count bits start
         data.push(0xFF); // C count bits continue: should yield 511
         data.resize(8 + 32, 0x00); // pad to declared comp_size
-        let result = decompress(&data, CompressionType::EfiStandard);
+        let result = decompress(&data, Compression::EfiStandard);
         assert!(
             result.is_err(),
             "expected Err for c_len number=511 stream, got Ok"
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Fix 2: oversized orig_size is rejected before allocation
-    // -----------------------------------------------------------------------
-
+    // Oversized orig_size is rejected before allocation.
     #[test]
     fn decompress_oversized_orig_size_returns_error() {
-        // Header claims to decompress to 65 MiB — well above the 64 MiB cap.
+        // Header claims to decompress to 65 MiB - well above the 64 MiB cap.
         let orig_size: u32 = 65 * 1024 * 1024;
         let comp_size: u32 = 8; // minimal payload
         let mut data = make_header(comp_size, orig_size);
         data.extend_from_slice(&[0u8; 8]);
-        let result = decompress(&data, CompressionType::EfiStandard);
+        let result = decompress(&data, Compression::EfiStandard);
         assert_eq!(
             result,
             Err(DecompressError::InvalidData("original size exceeds maximum (64 MiB)"))
         );
     }
 
-    // -----------------------------------------------------------------------
-    // Fix 9: positive Tiano test vector
-    //
-    // Vector generated with Python:
+    // Positive Tiano test vector, generated with:
     //   from uefi_firmware.efi_compressor import TianoCompress
     //   TianoCompress(b"Hello, Tiano!", 13)
-    //   → [25, 0, 0, 0, 13, 0, 0, 0, 0, 13, 59, 78, 72, 225, 193, 148,
-    //       59, 192, 241, 17, 40, 8, 22, 206, 144, 3, 19, 112, 86, 241,
-    //       249, 96, 0]
-    // -----------------------------------------------------------------------
-
     #[test]
     fn decompress_tiano_known_vector() {
         let compressed: &[u8] = &[
@@ -1036,13 +1029,14 @@ mod tests {
             0, 13, 59, 78, 72, 225, 193, 148, 59, 192, 241, 17, 40, 8, 22, 206, 144, 3, 19, 112,
             86, 241, 249, 96, 0,
         ];
-        let result = decompress(compressed, CompressionType::Tiano).unwrap();
+        let result = decompress(compressed, Compression::Tiano).unwrap();
         assert_eq!(result, b"Hello, Tiano!");
     }
 
-    // -----------------------------------------------------------------------
-    // Fix 10: truncated stream (header-only, no payload data) returns error
-    // -----------------------------------------------------------------------
+    #[test]
+    fn decompress_lzma_too_short() {
+        assert_eq!(decompress(&[0u8; 12], Compression::Lzma), Err(DecompressError::InputTooShort));
+    }
 
     #[test]
     fn decompress_truncated_stream_returns_error() {
@@ -1050,7 +1044,7 @@ mod tests {
         let mut src = vec![0u8; 8];
         src[0..4].copy_from_slice(&8u32.to_le_bytes()); // compressed_size = 8
         src[4..8].copy_from_slice(&100u32.to_le_bytes()); // original_size = 100
-        let result = decompress(&src, CompressionType::EfiStandard);
+        let result = decompress(&src, Compression::EfiStandard);
         assert!(result.is_err());
     }
 }
