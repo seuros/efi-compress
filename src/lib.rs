@@ -456,6 +456,34 @@ impl<'a> Decoder<'a> {
         0
     }
 
+    /// Decode a single canonical-Huffman symbol.
+    ///
+    /// Index the direct `table` by the top `index_bits` of `bit_buf`; if the
+    /// result is a tree pointer (`>= threshold`), walk `left`/`right` by
+    /// successive bits until a leaf symbol (`< threshold`) is reached.
+    ///
+    /// Shared by `read_c_len` (PT table), `decode_c` (C table), and `decode_p`
+    /// (PT table) — the three call sites differ only in table, index width, and
+    /// threshold. Does not consume bits; callers `fill_buf` the symbol's length.
+    fn decode_symbol(&self, table: &[u16], index_bits: u16, threshold: u16) -> u16 {
+        let mut sym = table[(self.bit_buf >> (BITBUFSIZ - index_bits)) as usize];
+        if sym >= threshold {
+            let mut mask = 1u32 << (BITBUFSIZ - 1 - index_bits);
+            loop {
+                sym = if self.bit_buf & mask != 0 {
+                    self.right[sym as usize]
+                } else {
+                    self.left[sym as usize]
+                };
+                mask >>= 1;
+                if sym < threshold {
+                    break;
+                }
+            }
+        }
+        sym
+    }
+
     // -----------------------------------------------------------------------
     // Block header readers
     // -----------------------------------------------------------------------
@@ -473,12 +501,8 @@ impl<'a> Decoder<'a> {
         if number == 0 {
             let ch = self.get_bits(nbit) as u16;
             // Fill entire PT table with the single code, and zero all lengths.
-            for entry in self.pt_table.iter_mut() {
-                *entry = ch;
-            }
-            for l in self.pt_len[..nn as usize].iter_mut() {
-                *l = 0;
-            }
+            self.pt_table.fill(ch);
+            self.pt_len[..nn as usize].fill(0);
             return 0;
         }
 
@@ -499,19 +523,16 @@ impl<'a> Decoder<'a> {
 
             // Special run-length encoding at the `special` position.
             if idx as u16 == special {
-                let mut ch2 = self.get_bits(2) as i16 - 1;
-                while ch2 >= 0 && idx < NPT {
-                    self.pt_len[idx] = 0;
-                    idx += 1;
-                    ch2 -= 1;
-                }
+                let run = (self.get_bits(2) as usize).min(NPT - idx);
+                self.pt_len[idx..idx + run].fill(0);
+                idx += run;
             }
         }
 
         // Zero-pad remaining entries up to nn.
-        while idx < nn as usize && idx < NPT {
-            self.pt_len[idx] = 0;
-            idx += 1;
+        let end = (nn as usize).min(NPT);
+        if idx < end {
+            self.pt_len[idx..end].fill(0);
         }
 
         // Clone to satisfy borrow checker: make_table needs both pt_len and left/right/pt_table.
@@ -534,12 +555,8 @@ impl<'a> Decoder<'a> {
 
         if number == 0 {
             let ch = self.get_bits(CBIT) as u16;
-            for l in self.c_len.iter_mut() {
-                *l = 0;
-            }
-            for entry in self.c_table.iter_mut() {
-                *entry = ch;
-            }
+            self.c_len.fill(0);
+            self.c_table.fill(ch);
             return;
         }
 
@@ -550,22 +567,8 @@ impl<'a> Decoder<'a> {
                 return;
             }
 
-            // Look up current symbol in PT table using top 8 bits.
-            let mut ch = self.pt_table[(self.bit_buf >> (BITBUFSIZ - 8)) as usize];
-            if ch >= NT as u16 {
-                let mut mask = 1u32 << (BITBUFSIZ - 1 - 8);
-                loop {
-                    ch = if self.bit_buf & mask != 0 {
-                        self.right[ch as usize]
-                    } else {
-                        self.left[ch as usize]
-                    };
-                    mask >>= 1;
-                    if ch < NT as u16 {
-                        break;
-                    }
-                }
-            }
+            // Decode the next PT symbol (top 8 bits), then consume its code bits.
+            let ch = self.decode_symbol(self.pt_table.as_ref(), 8, NT as u16);
             self.fill_buf(self.pt_len[ch as usize] as u16);
 
             if ch <= 2 {
@@ -578,12 +581,9 @@ impl<'a> Decoder<'a> {
                     // ch == 2
                     self.get_bits(CBIT) as i32 + 20
                 };
-                let mut count = count - 1;
-                while count >= 0 && idx < NC {
-                    self.c_len[idx] = 0;
-                    idx += 1;
-                    count -= 1;
-                }
+                let run = (count as usize).min(NC - idx);
+                self.c_len[idx..idx + run].fill(0);
+                idx += run;
             } else {
                 self.c_len[idx] = (ch - 2) as u8;
                 idx += 1;
@@ -591,10 +591,7 @@ impl<'a> Decoder<'a> {
         }
 
         // Zero-pad remaining C lengths.
-        while idx < NC {
-            self.c_len[idx] = 0;
-            idx += 1;
-        }
+        self.c_len[idx..].fill(0);
 
         // Build the C table. Clone c_len to satisfy the borrow checker.
         let c_len_copy: [u8; NC] = *self.c_len;
@@ -626,17 +623,13 @@ impl<'a> Decoder<'a> {
             self.block_size = self.get_bits(16) as u16;
 
             self.bad_table_flag = self.read_pt_len(NT as u16, TBIT, 3);
-            if self.bad_table_flag != 0 {
-                return Ok(0);
+            if self.bad_table_flag == 0 {
+                self.read_c_len();
             }
-
-            self.read_c_len();
-            if self.bad_table_flag != 0 {
-                return Ok(0);
+            if self.bad_table_flag == 0 {
+                // MAXNP is the threshold used by the C source (not NPT).
+                self.bad_table_flag = self.read_pt_len(MAXNP as u16, self.pbit, u16::MAX);
             }
-
-            // MAXNP is the threshold used by the C source (not NPT).
-            self.bad_table_flag = self.read_pt_len(MAXNP as u16, self.pbit, u16::MAX);
             if self.bad_table_flag != 0 {
                 return Ok(0);
             }
@@ -647,23 +640,8 @@ impl<'a> Decoder<'a> {
         }
         self.block_size -= 1;
 
-        // Look up using top 12 bits.
-        let mut idx = self.c_table[(self.bit_buf >> (BITBUFSIZ - 12)) as usize];
-        if idx >= NC as u16 {
-            let mut mask = 1u32 << (BITBUFSIZ - 1 - 12);
-            loop {
-                idx = if self.bit_buf & mask != 0 {
-                    self.right[idx as usize]
-                } else {
-                    self.left[idx as usize]
-                };
-                mask >>= 1;
-                if idx < NC as u16 {
-                    break;
-                }
-            }
-        }
-
+        // Decode the next C symbol (top 12 bits), then consume its code bits.
+        let idx = self.decode_symbol(self.c_table.as_ref(), 12, NC as u16);
         self.fill_buf(self.c_len[idx as usize] as u16);
         Ok(idx)
     }
@@ -672,24 +650,8 @@ impl<'a> Decoder<'a> {
     ///
     /// Mirrors `DecodeP()` in Decompress.c.
     fn decode_p(&mut self) -> u32 {
-        // Look up using top 8 bits.
-        let mut val = self.pt_table[(self.bit_buf >> (BITBUFSIZ - 8)) as usize];
-        if val >= MAXNP as u16 {
-            let mut mask = 1u32 << (BITBUFSIZ - 1 - 8);
-            loop {
-                val = if self.bit_buf & mask != 0 {
-                    self.right[val as usize]
-                } else {
-                    self.left[val as usize]
-                };
-                mask >>= 1;
-                if val < MAXNP as u16 {
-                    break;
-                }
-            }
-        }
-
-        // Consume the bits used to decode val.
+        // Decode the next P symbol (top 8 bits), then consume its code bits.
+        let val = self.decode_symbol(self.pt_table.as_ref(), 8, MAXNP as u16);
         self.fill_buf(self.pt_len[val as usize] as u16);
 
         let pos = val as u32;
